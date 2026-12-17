@@ -60,7 +60,7 @@ All logs go to **stderr** (stdout carries the MCP protocol on stdio).
 - **FastMCP's own messages** (e.g. "Starting MCP server") keep FastMCP's formatting, with their level controlled by `FASTMCP_LOG_LEVEL`.
 - **Log files (optional, local dev):** set `LOG_DIR=logs` (e.g. in `.env.dev`) to also write `logs/audit.jsonl` (the audit lines, pure JSON) and `logs/server.log` (everything else, including FastMCP's messages). A relative `LOG_DIR` is relative to the project folder. The files aren't rotated, so delete them whenever you like; `logs/` is gitignored.
 
-Audit logs contain Auth0 `sub`s and the values users searched for in pipelines. Decide retention and access when choosing where deployed logs are stored.
+Audit logs contain Auth0 `sub`s, the values users searched for in pipelines, and the first 4 KB of the loan data sent to `convert_loan` (which can include borrower details). Decide retention and access when choosing where deployed logs are stored.
 
 ## AWS credentials
 The server reads DynamoDB with whatever credentials boto3 finds. Locally that's the profile named by `AWS_PROFILE` in `.env` (the region also comes from the profile).

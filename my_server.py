@@ -19,6 +19,7 @@ from starlette.responses import HTMLResponse
 
 from audit_logging import AUDIT_LOG, AuditLogging, audit
 from identity import AUTH_ENABLED, describe_current_identity, get_current_sub, require_catalog_scope, warm_up_permissions_backend
+from loan_conversion import convert_loan
 from pipeline_guard import MAX_RESULT_BYTES, PipelineRejected, build_safe_pipeline, jsonify, read_capped
 from report_limits import ReportLimits
 
@@ -26,7 +27,7 @@ from report_limits import ReportLimits
 # stay at WARNING; LOG_LEVEL applies only to our own modules, so DEBUG doesn't flood the output.
 # FastMCP's own messages are separate, controlled by FASTMCP_LOG_LEVEL.
 logging.basicConfig(level=logging.WARNING, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
-for _name in ("__main__", "my_server", "identity", "pipeline_guard", "report_limits", "audit_logging"):
+for _name in ("__main__", "my_server", "identity", "pipeline_guard", "report_limits", "audit_logging", "loan_conversion"):
     logging.getLogger(_name).setLevel(os.getenv("LOG_LEVEL", "INFO"))
 
 # Optional, for local dev: also write logs to files. LOG_DIR unset means no files. No rotation, because
@@ -176,7 +177,23 @@ def run_report(pipeline: list[dict], ctx: Context) -> dict:
     return {"results": jsonify(docs), "returned_count": len(docs), "truncated": truncation is not None, "note": truncation}
 
 
-@mcp.tool(name="whoami", annotations=ToolAnnotations(read_only_hint=True, idempotent_hint=True))
+@mcp.tool(name="convert_loan", annotations=ToolAnnotations(read_only_hint=True, idempotent_hint=True))
+def convert_loan_tool(loan: dict) -> dict:
+    """Convert loan data into Knackly JSON. Nothing is saved or uploaded; the result is only returned.
+
+    `loan` MUST follow the `record.data` part of the schema returned by `get_report_schema` (the
+    object under `properties.record.properties.data`), not the whole record. Call that tool first
+    if you haven't already in this conversation. Ignore fields its `usage` notes mark DEPRECATED.
+
+    When the loan data comes from documents the user shared, only fill in what the documents
+    actually state: leave a field out rather than guessing, and tell the user what you left out.
+    If the data is rejected, the error names each bad field and why.
+    """
+    get_current_sub()  # the API itself is open, but this server is not an anonymous proxy for it
+    return convert_loan(loan)
+
+
+@mcp.tool(name="whoami",annotations=ToolAnnotations(read_only_hint=True, idempotent_hint=True))
 def whoami() -> dict:
     """Report the caller's identity, token status, and data access scope.
 
