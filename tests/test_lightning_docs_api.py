@@ -128,3 +128,60 @@ def test_rejected_token_is_not_reused(harness):
     with pytest.raises(ToolError, match="401"):
         asyncio.run(api.call_api("GET", "records", organization="alpha"))
     assert SUB not in api._token_cache
+
+
+# --- tools ------------------------------------------------------------------------------------
+
+
+@pytest.fixture
+def tools(monkeypatch):
+    """Call the registered tools through an in-memory MCP client. Returns (call, calls made to call_api)."""
+    import lightning_docs_tools
+    from fastmcp import Client, FastMCP
+
+    calls = []
+
+    async def fake_call_api(method, path, **kwargs):
+        calls.append((method, path, kwargs))
+        return {"ok": True}
+
+    monkeypatch.setattr(lightning_docs_tools, "call_api", fake_call_api)
+    server = FastMCP("test")
+    lightning_docs_tools.register(server)
+
+    async def call(name, arguments):
+        async with Client(server) as client:
+            return await client.call_tool(name, arguments, raise_on_error=False)
+
+    return (lambda name, arguments: asyncio.run(call(name, arguments))), calls
+
+
+def test_tool_passes_organization_and_params(tools):
+    call, calls = tools
+    result = call("get_documents", {"organization": "gamma", "record_id": "6a5164012648c4bd221647aa", "app": "MasterLoan", "acting_as": "alpha"})
+    assert not result.is_error
+    assert calls == [("GET", "records/6a5164012648c4bd221647aa/documents", {"organization": "gamma", "acting_as": "alpha", "params": {"app": "MasterLoan"}})]
+
+
+@pytest.mark.parametrize("record_id", ["../webhooks", "6a5164012648c4bd221647aa/run", "", "abc"])
+def test_record_id_that_could_change_the_url_is_rejected(tools, record_id):
+    call, calls = tools
+    assert call("get_record", {"organization": "alpha", "record_id": record_id}).is_error
+    assert not calls
+
+
+def test_only_create_and_run_are_marked_as_writing():
+    import lightning_docs_tools
+    from fastmcp import Client, FastMCP
+
+    server = FastMCP("test")
+    lightning_docs_tools.register(server)
+
+    async def listed():
+        async with Client(server) as client:
+            return {tool.name: tool.annotations.read_only_hint for tool in await client.list_tools()}
+
+    assert asyncio.run(listed()) == {
+        "list_records": True, "get_record": True, "get_documents": True, "verify_loan_data": True,
+        "create_record": False, "run_app": False,
+    }
