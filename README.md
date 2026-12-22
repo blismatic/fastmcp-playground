@@ -78,7 +78,9 @@ The server reads DynamoDB with whatever credentials boto3 finds. Locally that's 
          "arn:aws:dynamodb:us-east-1:<account-id>:table/<UsersTable>/index/<Auth0UserIdIndex>",
          "arn:aws:dynamodb:us-east-1:<account-id>:table/<UserOrganizationsTable>",
          "arn:aws:dynamodb:us-east-1:<account-id>:table/<UserOrganizationsTable>/index/*",
-         "arn:aws:dynamodb:us-east-1:<account-id>:table/<OrganizationsTable>"
+         "arn:aws:dynamodb:us-east-1:<account-id>:table/<OrganizationsTable>",
+         "arn:aws:dynamodb:us-east-1:<account-id>:table/<OrganizationDelegationsTable>",
+         "arn:aws:dynamodb:us-east-1:<account-id>:table/<OrganizationDelegationsTable>/index/*"
        ]
      }]
    }

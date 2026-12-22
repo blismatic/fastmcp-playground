@@ -200,6 +200,12 @@ def whoami() -> dict:
     `access` states the scope in plain language. If `all_catalogs` is true (staff), `run_report`
     covers every catalog and `catalogs` is null. Otherwise `catalogs` lists the only catalogs
     reports can include.
+
+    `organizations` lists the Lightning Docs organizations the caller can act in (null for staff,
+    who are not limited to a list). Each has a `name`, the `slug` the Lightning Docs API uses, and
+    its `catalog`. `member` is true when the caller belongs to it directly; `via` lists the slugs
+    of the caller's own organizations that have a delegation to it. A `catalog` only counts for
+    reports when `member` is true.
     """
     return describe_current_identity()
 

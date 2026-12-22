@@ -1,7 +1,7 @@
-"""Who is calling, and which catalogs they may read.
+"""Who is calling, which catalogs they may read, and which organizations they may act in.
 
-The Auth0 `sub` comes from the verified access token. Staff status and catalog access
-come from a live DynamoDB read (cached for a short TTL), so permission changes take
+The Auth0 `sub` comes from the verified access token. Staff status, catalog access and
+organizations come from a live DynamoDB read (cached for a short TTL), so permission changes take
 effect without the user logging in again.
 
 Everything here fails closed: the only ways to get `is_staff=True` are an explicit
@@ -13,7 +13,7 @@ import functools
 import logging
 import os
 import time
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
 from datetime import UTC, datetime
 
 import cachetools.func
@@ -43,12 +43,25 @@ class PermissionsUnavailableError(ToolError):
 
 
 @dataclass(frozen=True, slots=True)
+class Organization:
+    """A Lightning Docs organization the user can act in through the API."""
+
+    name: str
+    slug: str  # what the Lightning Docs API calls the organization
+    catalog: str  # Knackly catalog, as stored on loan documents
+    member: bool  # the user's account belongs to this organization directly
+    via: tuple[str, ...] = ()  # slugs of the user's own organizations that have a delegation to this one
+
+
+@dataclass(frozen=True, slots=True)
 class UserPermissions:
     """Represents the permissions of a user, including their Auth0 `sub`, staff status, and accessible catalogs."""
 
     sub: str
     is_staff: bool = False
+    # Report scope: catalogs of the organizations the user belongs to directly. Delegations never add to it.
     catalogs: tuple[str, ...] = ()  # tuple, not list -- it's cached and shared across threads
+    organizations: tuple[Organization, ...] = ()  # empty for staff, who are not limited to a list
 
     @property
     def has_any_access(self) -> bool:
@@ -106,6 +119,8 @@ class _Tables:
     user_orgs: str
     user_orgs_account_index: str
     orgs: str
+    org_delegations: str
+    org_delegations_source_index: str
 
 
 _TABLE_ENV_VARS = {
@@ -114,6 +129,8 @@ _TABLE_ENV_VARS = {
     "user_orgs": "DYNAMO_USER_ORGS_TABLE",
     "user_orgs_account_index": "DYNAMO_USER_ORGS_ACCOUNT_INDEX",
     "orgs": "DYNAMO_ORGS_TABLE",
+    "org_delegations": "DYNAMO_ORG_DELEGATIONS_TABLE",
+    "org_delegations_source_index": "DYNAMO_ORG_DELEGATIONS_SOURCE_INDEX",
 }
 
 
@@ -128,6 +145,38 @@ def _tables() -> _Tables:
         logger.error("DynamoDB table configuration missing: %s", missing)
         raise PermissionsUnavailableError("The permissions service is not configured. Contact an administrator.")
     return _Tables(**names)
+
+
+def _batch_get_orgs(client, table: str, raw_ids: list[dict]) -> dict[object, dict]:
+    """OrganizationsTable: id (PK) in raw_ids -> {id: {id, name, slug, catalogName}}. Unknown ids are left out."""
+    orgs: dict[object, dict] = {}
+    for start in range(0, len(raw_ids), BATCH_GET_MAX_KEYS):
+        pending = {
+            table: {
+                "Keys": [{"id": raw_id} for raw_id in raw_ids[start : start + BATCH_GET_MAX_KEYS]],
+                "ProjectionExpression": "#i, #n, #s, #c",
+                "ExpressionAttributeNames": {"#i": "id", "#n": "name", "#s": "slug", "#c": "catalogName"},
+            }
+        }
+        for attempt in range(BATCH_GET_MAX_RETRIES + 1):
+            response = client.batch_get_item(RequestItems=pending)
+            for item in response.get("Responses", {}).get(table, []):
+                org = {key: _deserializer.deserialize(value) for key, value in item.items()}
+                orgs[org["id"]] = org
+            pending = response.get("UnprocessedKeys") or {}
+            if not pending:
+                break
+            time.sleep(0.05 * 2**attempt)
+        else:
+            logger.error("BatchGetItem left unprocessed keys after %d retries", BATCH_GET_MAX_RETRIES)
+            raise PermissionsUnavailableError("The permissions service is busy. Try again shortly.")
+    return orgs
+
+
+def _text(org: dict, key: str) -> str:
+    """The org's attribute as a string, or "" if it is missing or not a string."""
+    value = org.get(key)
+    return value if isinstance(value, str) else ""
 
 
 def _lookup_permissions_uncached(sub: str) -> UserPermissions:
@@ -176,35 +225,54 @@ def _lookup_permissions_uncached(sub: str) -> UserPermissions:
             if "organizationId" in row:
                 org_keys[_deserializer.deserialize(row["organizationId"])] = row["organizationId"]
 
-    # 3. OrganizationsTable: id (PK) in org ids -> catalogName
-    catalogs: set[str] = set()
-    raw_ids = list(org_keys.values())
-    for start in range(0, len(raw_ids), BATCH_GET_MAX_KEYS):
-        pending = {
-            tables.orgs: {
-                "Keys": [{"id": raw_id} for raw_id in raw_ids[start : start + BATCH_GET_MAX_KEYS]],
-                "ProjectionExpression": "#c",
-                "ExpressionAttributeNames": {"#c": "catalogName"},
-            }
-        }
-        for attempt in range(BATCH_GET_MAX_RETRIES + 1):
-            response = client.batch_get_item(RequestItems=pending)
-            for org in response.get("Responses", {}).get(tables.orgs, []):
-                if "catalogName" in org:
-                    name = _deserializer.deserialize(org["catalogName"])
-                    if isinstance(name, str) and name:
-                        catalogs.add(name)
-            pending = response.get("UnprocessedKeys") or {}
-            if not pending:
-                break
-            time.sleep(0.05 * 2**attempt)
-        else:
-            logger.error("BatchGetItem left unprocessed keys after %d retries", BATCH_GET_MAX_RETRIES)
-            raise PermissionsUnavailableError("The permissions service is busy. Try again shortly.")
-
+    # 3. OrganizationsTable: id (PK) in org ids -> name, slug, catalogName
+    member_orgs = _batch_get_orgs(client, tables.orgs, list(org_keys.values()))
+    catalogs = {catalog for org in member_orgs.values() if (catalog := _text(org, "catalogName"))}
     if STAFF_CATALOG in catalogs:
         return UserPermissions(sub, is_staff=True)  # catalogs irrelevant -- full access
-    return UserPermissions(sub, is_staff=False, catalogs=tuple(sorted(catalogs)))
+
+    # 4. OrganizationDelegationsTable GSI on sourceOrganizationId -> targetOrganizationId.
+    # One layer only: a target's own delegations are never followed.
+    via: dict[object, set[str]] = {}  # target org id -> slugs of the user's orgs that delegate to it
+    target_keys: dict[object, dict] = {}
+    for org_id, org in member_orgs.items():
+        source_slug = _text(org, "slug")
+        if not source_slug:
+            continue  # the API names the source organization by slug
+        for page in client.get_paginator("query").paginate(
+            TableName=tables.org_delegations,
+            IndexName=tables.org_delegations_source_index,
+            KeyConditionExpression="#s = :s",
+            ProjectionExpression="#t",
+            ExpressionAttributeNames={"#s": "sourceOrganizationId", "#t": "targetOrganizationId"},
+            ExpressionAttributeValues={":s": org_keys[org_id]},
+        ):
+            for row in page.get("Items", []):
+                if "targetOrganizationId" in row:
+                    target_id = _deserializer.deserialize(row["targetOrganizationId"])
+                    if target_id != org_id:
+                        via.setdefault(target_id, set()).add(source_slug)
+                        target_keys[target_id] = row["targetOrganizationId"]
+
+    # 5. OrganizationsTable again, for delegated orgs the user isn't already a member of.
+    new_targets = [raw_id for target_id, raw_id in target_keys.items() if target_id not in member_orgs]
+    all_orgs = member_orgs | _batch_get_orgs(client, tables.orgs, new_targets)
+    organizations = [
+        Organization(
+            name=_text(org, "name") or slug,
+            slug=slug,
+            catalog=_text(org, "catalogName"),
+            member=org_id in member_orgs,
+            via=tuple(sorted(via.get(org_id, ()))),
+        )
+        for org_id, org in all_orgs.items()
+        if (slug := _text(org, "slug"))  # without a slug the API can't address it
+    ]
+    return UserPermissions(
+        sub,
+        catalogs=tuple(sorted(catalogs)),
+        organizations=tuple(sorted(organizations, key=lambda org: org.slug)),
+    )
 
 
 # ttl_cache is lock-protected (unlike the bare TTLCache class) and caches return values only,
@@ -243,6 +311,7 @@ def warm_up_permissions_backend() -> None:
         tables.users: tables.users_auth0_index,
         tables.user_orgs: tables.user_orgs_account_index,
         tables.orgs: None,
+        tables.org_delegations: tables.org_delegations_source_index,
     }
     try:
         for name, index_name in required_indexes.items():
@@ -267,6 +336,7 @@ def describe_current_identity() -> dict:
         "is_staff": False,
         "all_catalogs": False,
         "catalogs": None,
+        "organizations": None,
         "access": "No report access.",
         "permissions_error": None,
     }
@@ -285,7 +355,7 @@ def describe_current_identity() -> dict:
         info["access"] = f"No report access: {exc}"
         return info
 
-    # Staff get `catalogs: None`, never `[]`: agents read an empty list as "no access".
+    # Staff get `catalogs: None` and `organizations: None`, never `[]`: agents read an empty list as "no access".
     # `access` states the scope in plain language so it can't be misread.
     if perms.is_staff:
         info.update(
@@ -293,7 +363,10 @@ def describe_current_identity() -> dict:
             all_catalogs=True,
             access="Staff: reports cover every catalog; results are not filtered by catalog.",
         )
-    elif perms.catalogs:
+        return info
+
+    info["organizations"] = [{**asdict(org), "via": list(org.via)} for org in perms.organizations]
+    if perms.catalogs:
         info.update(catalogs=list(perms.catalogs), access=f"Reports only include these catalogs: {', '.join(perms.catalogs)}.")
     else:
         info.update(catalogs=[], access="No report access: this account is not authorized for any catalogs.")
