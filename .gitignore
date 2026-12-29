@@ -3,6 +3,7 @@
 .env.dev
 logs/
 .pytest_cache
+utilities/triggerfunction.js
 
 # Python-generated files
 __pycache__/

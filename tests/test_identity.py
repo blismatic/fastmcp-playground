@@ -8,10 +8,11 @@ SUB = "waad|MixedCaseSub123"
 class FakeDynamo:
     """Just enough of the DynamoDB client for _lookup_permissions_uncached."""
 
-    def __init__(self, user_rows, org_ids=(), catalogs=None):
+    def __init__(self, user_rows, org_ids=(), catalogs=None, delegations=None):
         self.user_rows = user_rows
-        self.org_ids = org_ids
-        self.catalogs = catalogs or {}
+        self.org_ids = org_ids  # orgs the user belongs to
+        self.catalogs = catalogs or {}  # every org that exists: id -> catalogName (slug is the lowercased catalog)
+        self.delegations = delegations or {}  # source org id -> target org ids
         self.queried_subs = []
 
     def query(self, **kwargs):
@@ -19,12 +20,21 @@ class FakeDynamo:
         return {"Items": self.user_rows[: kwargs["Limit"]]}
 
     def get_paginator(self, _name):
-        rows = [{"organizationId": {"S": org_id}} for org_id in self.org_ids]
-        return type("Paginator", (), {"paginate": lambda _self, **_kw: [{"Items": rows}]})()
+        def paginate(_self, **kwargs):
+            if kwargs["TableName"] == "dynamo_org_delegations_table":
+                source = kwargs["ExpressionAttributeValues"][":s"]["S"]
+                return [{"Items": [{"targetOrganizationId": {"S": target}} for target in self.delegations.get(source, [])]}]
+            return [{"Items": [{"organizationId": {"S": org_id}} for org_id in self.org_ids]}]
+
+        return type("Paginator", (), {"paginate": paginate})()
 
     def batch_get_item(self, RequestItems):
         (table, request), = RequestItems.items()
-        orgs = [{"catalogName": {"S": self.catalogs[key["id"]["S"]]}} for key in request["Keys"] if key["id"]["S"] in self.catalogs]
+        orgs = [
+            {"id": key["id"], "name": {"S": f"{catalog} Inc"}, "slug": {"S": catalog.lower()}, "catalogName": {"S": catalog}}
+            for key in request["Keys"]
+            if (catalog := self.catalogs.get(key["id"]["S"]))
+        ]
         return {"Responses": {table: orgs}}
 
 
@@ -67,6 +77,32 @@ def test_non_archived_non_staff_gets_their_catalogs(use_fake):
     assert not perms.is_staff and perms.catalogs == ("PKCap", "Renovo")
 
 
+def test_delegations_add_organizations_but_not_report_catalogs(use_fake):
+    Org = identity.Organization
+    use_fake(
+        FakeDynamo(
+            [{"globalRole": {"S": "user"}}],
+            org_ids=["a", "b"],
+            catalogs={"a": "Alpha", "b": "Beta", "c": "Gamma", "d": "Delta", "e": "Echo"},
+            # a -> b (also a member), a and b -> c (two parents), c -> d (second layer), a -> a (self), e unrelated
+            delegations={"a": ["b", "c", "a"], "b": ["c"], "c": ["d"]},
+        )
+    )
+    perms = identity._lookup_permissions_uncached(SUB)
+    assert perms.catalogs == ("Alpha", "Beta")  # reports: direct memberships only
+    assert perms.organizations == (
+        Org("Alpha Inc", "alpha", "Alpha", member=True),
+        Org("Beta Inc", "beta", "Beta", member=True, via=("alpha",)),
+        Org("Gamma Inc", "gamma", "Gamma", member=False, via=("alpha", "beta")),
+    )
+
+
+def test_delegation_to_demo_org_does_not_make_staff(use_fake):
+    use_fake(FakeDynamo([{"globalRole": {"S": "user"}}], org_ids=["a"], catalogs={"a": "Alpha", "d": "Demo"}, delegations={"a": ["d"]}))
+    perms = identity._lookup_permissions_uncached(SUB)
+    assert not perms.is_staff and perms.catalogs == ("Alpha",)
+
+
 def test_demo_org_member_is_staff(use_fake):
     use_fake(FakeDynamo([{"globalRole": {"S": "user"}}], org_ids=["o1", "o2"], catalogs={"o1": "PKCap", "o2": "Demo"}))
     assert identity._lookup_permissions_uncached(SUB).is_staff
@@ -94,11 +130,14 @@ def test_staff_access_says_all_catalogs_not_an_empty_list(whoami_as):
     info = whoami_as(identity.UserPermissions(SUB, is_staff=True))
     assert info["is_staff"] is True and info["all_catalogs"] is True
     assert info["catalogs"] is None  # never [], which agents read as "no access"
+    assert info["organizations"] is None
     assert "every catalog" in info["access"]
 
 
 def test_non_staff_access_lists_only_their_catalogs(whoami_as):
-    info = whoami_as(identity.UserPermissions(SUB, catalogs=("PKCap", "Renovo")))
+    org = identity.Organization("Other Inc", "other", "Other", member=False, via=("pkcap",))
+    info = whoami_as(identity.UserPermissions(SUB, catalogs=("PKCap", "Renovo"), organizations=(org,)))
+    assert info["organizations"] == [{"name": "Other Inc", "slug": "other", "catalog": "Other", "member": False, "via": ["pkcap"]}]
     assert info["all_catalogs"] is False
     assert info["catalogs"] == ["PKCap", "Renovo"]
     assert "PKCap, Renovo" in info["access"]
