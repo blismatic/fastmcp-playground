@@ -23,6 +23,7 @@ from lightning_docs_tools import register as register_lightning_docs_tools
 from loan_conversion import convert_loan
 from pipeline_guard import MAX_RESULT_BYTES, PipelineRejected, build_safe_pipeline, jsonify, read_capped
 from report_limits import ReportLimits
+from report_schema import report_schema
 
 # Logs go to stderr -- never stdout, which carries the MCP protocol on stdio. Third-party libraries
 # stay at WARNING; LOG_LEVEL applies only to our own modules, so DEBUG doesn't flood the output.
@@ -109,19 +110,22 @@ async def setup_page(request: Request) -> HTMLResponse:
 
 
 @mcp.tool(name="get_report_schema", annotations=ToolAnnotations(read_only_hint=True, idempotent_hint=True))
-def get_report_schema() -> ToolResult:
-    """Return the JSON schema of the documents that `run_report` queries.
+def get_report_schema(sections: list[str] | None = None) -> ToolResult:
+    """Return the JSON schema of the documents that `run_report` queries, and that loan data must follow.
 
-    Call this once per conversation before writing a pipeline: every field name and the nesting in a
-    pipeline must match this schema. The record's own data is under `record.data`. Fields marked
-    DEPRECATED in their `usage` notes still hold data in older records; the note says where newer data
-    lives, so check both places.
+    The schema is too big for one reply, so read it in two steps. Call this with no arguments once
+    per conversation for the outline: the whole record, with the small fields of `record.data` in
+    full and each big section replaced by a note giving its size. Then call it again with
+    `sections` set to the names of the big sections you need, to get the fields inside them. Keep
+    each call under about 40,000 bytes, using the sizes in the outline, so nothing is cut off. A
+    `$ref` to `#/definitions/...` points at the `definitions` in the outline.
+
+    Read every section you will use before writing a pipeline or loan data: field names and nesting
+    must match the schema. Fields marked DEPRECATED in their `usage` notes still hold data in older
+    records; the note says where newer data lives, so check both places.
     """
-    schemas = Path(__file__).parent / "schemas"
-    parent = json.loads((schemas / "parent.json").read_text(encoding="utf-8"))
-    parent["properties"]["record"]["properties"]["data"] = json.loads((schemas / "data_model_schema.json").read_text(encoding="utf-8"))
-    # Text only (no structured copy), so clients don't receive this ~44k-token schema twice.
-    return ToolResult(content=json.dumps(parent, separators=(",", ":")))
+    # Text only (no structured copy), so clients don't receive the schema twice.
+    return ToolResult(content=json.dumps(report_schema(sections), separators=(",", ":")))
 
 
 def _explain_mongo_failure(exc: OperationFailure) -> str:
@@ -143,7 +147,8 @@ def run_report(pipeline: list[dict], ctx: Context) -> dict:
 
     IMPORTANT: The pipeline's field names and structure MUST conform to the
     schema returned by the `get_report_schema` tool. Call it first if you
-    haven't already in this conversation, and only reference fields from it.
+    haven't already in this conversation, including for each big section the
+    pipeline touches, and only reference fields from it.
 
     Allowed stages: $match, $project, $addFields, $set, $unset, $group, $sort,
     $sortByCount, $limit, $skip, $count, $unwind, $replaceRoot, $replaceWith,
@@ -185,7 +190,7 @@ def convert_loan_tool(loan: dict) -> dict:
 
     `loan` MUST follow the `record.data` part of the schema returned by `get_report_schema` (the
     object under `properties.record.properties.data`), not the whole record. Call that tool first
-    if you haven't already in this conversation. Ignore fields its `usage` notes mark DEPRECATED.
+    if you haven't already in this conversation, including for each big section you fill in. Ignore fields its `usage` notes mark DEPRECATED.
 
     When the loan data comes from documents the user shared, only fill in what the documents
     actually state: leave a field out rather than guessing, and tell the user what you left out.

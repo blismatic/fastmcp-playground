@@ -27,7 +27,7 @@ Loan = Annotated[
     dict,
     Field(
         description="Loan data following the `record.data` part of the schema from `get_report_schema` "
-        "(the object under `properties.record.properties.data`), not the whole record."
+        "(the object under `properties.record.properties.data`), not the whole record. Read each big section you fill in with its `sections` argument first."
     ),
 ]
 
