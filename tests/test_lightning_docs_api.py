@@ -163,6 +163,13 @@ def test_tool_passes_organization_and_params(tools):
     assert calls == [("GET", "records/6a5164012648c4bd221647aa/documents", {"organization": "gamma", "acting_as": "alpha", "params": {"app": "MasterLoan"}})]
 
 
+@pytest.mark.parametrize("tool, path", [("verify_loan_data", "validate-record"), ("create_record", "create-record")])
+def test_loan_tools_skip_the_organization_profile(tools, tool, path):
+    call, calls = tools
+    assert not call(tool, {"organization": "alpha", "loan": {"a": 1}}).is_error
+    assert calls == [("POST", path, {"organization": "alpha", "acting_as": None, "params": {"skipProfileConversion": "true"}, "json": {"a": 1}})]
+
+
 @pytest.mark.parametrize("record_id", ["../webhooks", "6a5164012648c4bd221647aa/run", "", "abc"])
 def test_record_id_that_could_change_the_url_is_rejected(tools, record_id):
     call, calls = tools

@@ -31,7 +31,9 @@ Loan = Annotated[
     ),
 ]
 
-READ_ONLY = ToolAnnotations(read_only_hint=True, open_world_hint=True)
+# The loan is already in the Lightning Docs schema, so the organization's own profile must not convert it.
+_SKIP_PROFILE = {"skipProfileConversion": "true"}
+READ_ONLY =ToolAnnotations(read_only_hint=True, open_world_hint=True)
 
 
 async def list_records(
@@ -60,7 +62,7 @@ async def verify_loan_data(organization: Organization, loan: Loan, acting_as: Ac
     Run this before `create_record` and show the user the warnings. `warningCount: 0` means the
     data passed. Each warning names the field (`key`) and what is wrong with it.
     """
-    return await call_api("POST", "validate-record", organization=organization, acting_as=acting_as, json=loan)
+    return await call_api("POST", "validate-record", organization=organization, acting_as=acting_as, params=_SKIP_PROFILE, json=loan)
 
 
 async def create_record(organization: Organization, loan: Loan, acting_as: ActingAs = None) -> dict:
@@ -74,7 +76,7 @@ async def create_record(organization: Organization, loan: Loan, acting_as: Actin
     Give the user the returned `interviewUrl`: it is the link where they open the record to
     review and finish it. Keep the returned `id` for `run_app` and `get_documents`.
     """
-    return await call_api("POST", "create-record", organization=organization, acting_as=acting_as, json=loan)
+    return await call_api("POST", "create-record", organization=organization, acting_as=acting_as, params=_SKIP_PROFILE, json=loan)
 
 
 async def run_app(organization: Organization, record_id: RecordId, app: App = None, acting_as: ActingAs = None) -> dict:
